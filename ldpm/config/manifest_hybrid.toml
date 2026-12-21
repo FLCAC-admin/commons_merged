@@ -1,6 +1,6 @@
 [build]
 name = "Commons_Merged_Hybrid"
-version = "0.1.0-beta"
+version = "0.2.0"
 
 [dependencies]
 # LCI data packages
@@ -8,6 +8,9 @@ USEEIO_v2 = "*"
 USLCI_Database_Public = "*" # asterisk wildcard resovles to latest release
 US_electricity_baseline = { version = "*", exclude = "product_systems" }
 Woody_biomass = "*"
+# CDD Collab HEAD until the public Commons release is cut; then pin that version.
+Construction_and_demolition_2022_update_2 = { commit = "39355938b828ed3df57ce4d18af3690b903fb98f" }
+Heavy_equipment_operation = "1.2025-07.0"
 # Building_Systems = "*"
 # construction_materials = "*"
 
