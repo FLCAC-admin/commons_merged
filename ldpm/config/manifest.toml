@@ -1,6 +1,6 @@
 [build]
 name = "Commons_Merged"
-version = "0.1.0-beta"
+version = "0.2.0"
 
 [dependencies]
 # LCI data packages
@@ -8,6 +8,8 @@ USLCI_Database_Public = "*" # asterisk wildcard resovles to latest release
 # USLCI_Database_Public = { commit = "b7c77cf481140a9aa2ad3d2c0d661abbc34e8c74" }
 US_electricity_baseline = { version = "*", exclude = "product_systems" }
 Woody_biomass = "*"
+Construction_and_demolition_2022_update_2 = "*"
+Heavy_equipment_operation = "*"
 # Building_Systems = "*"
 # construction_materials = "*"
 
