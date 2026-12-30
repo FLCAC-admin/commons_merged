@@ -2,6 +2,7 @@
 *.log
 *.zip
 
+pixi.lock
 .pixi/*
 !.pixi/config.toml
 
