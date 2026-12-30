@@ -8,9 +8,8 @@ USLCI_Database_Public = "*" # asterisk wildcard resovles to latest release
 # USLCI_Database_Public = { commit = "b7c77cf481140a9aa2ad3d2c0d661abbc34e8c74" }
 US_electricity_baseline = { version = "*", exclude = "product_systems" }
 Woody_biomass = "*"
-# CDD Collab HEAD until the public Commons release is cut; then pin that version.
-Construction_and_demolition_2022_update_2 = { commit = "39355938b828ed3df57ce4d18af3690b903fb98f" }
-Heavy_equipment_operation = "1.2025-07.0"
+Construction_and_demolition_2022_update_2 = "*"
+Heavy_equipment_operation = "*"
 # Building_Systems = "*"
 # construction_materials = "*"
 
