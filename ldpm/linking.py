@@ -7,7 +7,7 @@ import msgspec
 import pandas as pd
 import yaml
 
-from ldpm.utils import PATHS, format_log_msg, merge_nested_dicts
+from ldpm.utils import PATHS, format_log_list, merge_nested_dicts
 
 
 log = logging.getLogger(__name__)
@@ -124,9 +124,9 @@ def classify_exchanges(df_exchanges: pd.DataFrame) -> tuple[pd.DataFrame, pd.Dat
                                         ~df_exchanges.index.isin(df_providers.index) &
                                         ~df_exchanges.index.isin(df_validate.index)]
         bad_exchanges = df_bad_exchanges[['p.@id', 'e.internalId']].to_dict('records')
-        log.warning(format_log_msg(
-            ['Possibly invalid exchange patterns detected:',
-             f'\t- {"\n\t\t- ".join([str(e) for e in bad_exchanges])}']))
+        log.warning(format_log_list(
+            header='Possibly invalid exchange patterns detected:',
+            items=[str(e) for e in bad_exchanges]))
         # capture exchange definition/orientation patterns that may disrupt linking
         df_odd_exchanges = df_exchanges.query(
             '(`e.flow.flowType` == "PRODUCT_FLOW" and `e.isInput` and `e.isQuantitativeReference`) or '
@@ -134,9 +134,9 @@ def classify_exchanges(df_exchanges: pd.DataFrame) -> tuple[pd.DataFrame, pd.Dat
             '(`e.flow.flowType` == "WASTE_FLOW" and not `e.isInput` and `e.isQuantitativeReference`)'
             )
         odd_exchanges = df_odd_exchanges[['p.@id', 'e.internalId']].to_dict('records')
-        log.debug(format_log_msg(
-            ['Odd exchange patterns detected:',
-             f'\t- {"\n\t\t- ".join([str(e) for e in odd_exchanges])}']))
+        log.debug(format_log_list(
+            header='Odd exchange patterns detected:',
+            items=[str(e) for e in odd_exchanges]))
     return (df_consumers_unlinked, df_providers)
 
 
@@ -216,6 +216,18 @@ def assign_providers(
         .groupby('e.flow.@id')['provider_candidate'].agg(lambda x: 'Please select a provider:\n' + '\n'.join(x))
         .to_dict()
         )
+    # TODO: compile provider candidates as dict-like str [LEFT OFF HERE]
+    '''
+    Exchange info:
+    \texchange.flow.name: <name>
+    \texchange.description: <description> 
+    
+    Please select a provider:
+    \tprocess.@id: <uuid>
+    \t\t<dpkg.id>:
+    \t\tprocess.name: <name>
+    \t\tprocess.location: <location>
+    '''
     providers_multi_candidates |= {'3bca3bc6-2443-3184-8976-72dc98d258f6':
                                        'Please Select a Provider:\nUS_electricity_baseline: many'}
     links_recommended = (

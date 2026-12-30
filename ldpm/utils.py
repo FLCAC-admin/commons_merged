@@ -1,4 +1,4 @@
-import logging
+import textwrap
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -8,7 +8,6 @@ from platformdirs import user_data_dir
 from ldpm import __path__ as root_path
 
 
-# %% paths container
 ROOT_PATH = Path(*root_path)
 
 @dataclass
@@ -28,10 +27,9 @@ class Paths:
         self.cache.mkdir(parents=True, exist_ok=True)
         # TODO: split cache into FLCAC [dependencies] and <name?> for [external-dependencies]
 
-PATHS = Paths()
+PATHS = Paths()  # singleton paths container
 
 
-# %% logging
 LOGGING_CONFIG = {
     'version': 1,
     'disable_existing_loggers': False,
@@ -76,30 +74,42 @@ LOGGING_CONFIG = {
 }
 
 
-# %% helper funcs
-def format_log_msg(text: list[str]):
-    return '\n\t' + '\n\t'.join(text)
+def format_log_list(
+    items: list[str], 
+    header: str | None = None,
+    footer: str | None = None,
+    bullet: str = '•', 
+    indent: int = 0,
+) -> str:
+    delim = ('\t' if header else '') + f'{bullet} '
+    return textwrap.indent(
+        text=((f'{header}:\n' if header else '') +
+              delim + f'\n{delim}'.join(items) +
+              (f'\n{footer}' if footer else '')),
+        prefix=('\t' * indent))
+
+
+def format_log_msg(text: list[str], delim: str = '\n\t') -> str:
+    return delim + delim.join(text)
 
 
 def find_file(file_name: str):
     """
     Attempt to find a single file within the project directory
     """
-    log = logging.getLogger(__name__)
     file_paths = list(PATHS.project.rglob(file_name))
     if len(file_paths) == 0:
         msg = f'No "{file_name}" file detected in the repo.'
-        log.error(msg)
-        raise FileNotFoundError(msg)
+        raise FileNotFoundError('\n' + msg)
     elif len(file_paths) > 1:
         printable_file_paths = [str(fp.relative_to(PATHS.project.parent)) 
                                 for fp in file_paths]
-        msg = format_log_msg(
-            [f'Multiple files named "{file_name}" detected in the repo:',
-             f'\t- {"\n\t\t- ".join(printable_file_paths)}',
-             'Please use unique file names.'])
-        log.error(msg)
-        raise RuntimeError(msg)
+        msg = format_log_list(
+            header=f'Multiple files named "{file_name}" detected in the repo', 
+            items=printable_file_paths,
+            footer='Please ensure file names are unique.',
+            indent=1)
+        raise RuntimeError('\n' + msg)
     elif len(file_paths) == 1:
         file_path, = file_paths
         return file_path

@@ -19,14 +19,13 @@ import sys
 import tomllib
 import zipfile as zf
 from collections import defaultdict
-from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
 import yaml
 
-from ldpm.utils import LOGGING_CONFIG, PATHS, find_file, format_log_msg
+from ldpm.utils import LOGGING_CONFIG, PATHS, find_file, format_log_list
 
 logging.config.dictConfig(LOGGING_CONFIG)
 log = logging.getLogger(__name__)
@@ -45,8 +44,8 @@ class DataPackage:
     group: str = field(init=False, repr=False)
     
     @property
-    def id(self):
-        if self.version:  
+    def id(self) -> str:
+        if self.version:
             return f'{self.name}--v{self.version}'   # public release
         else:
             return f'{self.name}--_{self.commitId}'  # pre-release
@@ -93,12 +92,12 @@ class DataPackage:
             if _type not in valid_types:
                 invalid_types.append(_type)
         if invalid_types:
-            msg = format_log_msg(
-                [f'Invalid excluded type(s) for {self.name}:',
-                 f'\t- {"\n\t\t- ".join(invalid_types)}',
-                 'Please use only "folder" type labels of Zip packages in olca-schema docs:'
-                 '\thttps://greendelta.github.io/olca-schema/#zip-packages'])
-            raise ValueError(msg)
+            msg = msg = format_log_list(
+                header='Invalid excluded type(s) for {dpkg.name}',
+                items=invalid_types,
+                footer=('Please use only "folder" type labels of Zip packages in olca-schema docs:'
+                        '\n\thttps://greendelta.github.io/olca-schema/#zip-packages'))
+            raise ValueError('\n' + msg)
         # infer .group from .name
         try:
             groups = [group for group, dpkgs in INDEX_DPKG.items()
@@ -111,15 +110,19 @@ class DataPackage:
             elif len(groups) > 1:
                 msg = (f'Multiple groups contain a dpkg named "{self.name}";'
                        ' contact FLCAC admin to fix.')
-            log.exception(msg)
-            raise ValueError(msg) from e
+            raise RuntimeError(msg) from e
 
         match (self.version, self.commitId):
             case (_version, None):
                 if _version == "*":  # replace wildcard w/ latest version
                     _version = next(iter(INDEX_DPKG[_group][self.name]))
                     attribute_updates |= {'version': _version}
-                attribute_updates |= {'commitId': INDEX_DPKG[_group][self.name][_version]}
+                try:
+                    attribute_updates |= {'commitId': INDEX_DPKG[_group][self.name][_version]}
+                except KeyError as e:
+                    msg = f'Version "{_version}" of data package "{self.name}" is unavailable, per data_packages.yaml.'
+                    raise KeyError(msg) from e
+                    
             case (None, _commitId):
                 # if .commitId hash in INDEX_DPKG, use corresponding version; else None
                 _version = next((k for k, v in INDEX_DPKG[_group][self.name].items() if v == _commitId), 
@@ -127,19 +130,19 @@ class DataPackage:
                 attribute_updates |= {'version': _version}
             case (_, _):
                 # validate mutually exclusive usage of .version and .commitId on init
-                error_msg = ('Cannot initialize {self.name} with both .version and .commitId. '
-                             'In manifest TOML, please use only `version` for a public release '
-                             'or `commitId` for a pre-release (private).')
-                raise ValueError(error_msg)
+                msg = ('Cannot initialize {self.name} with both .version and .commitId. '
+                       'In manifest TOML, please use only `version` for a public release '
+                       'or `commitId` for a pre-release (private).')
+                raise ValueError('\n' + msg)
         # set post-init attributes on frozen instance
         for attr, value in attribute_updates.items():
             object.__setattr__(self, attr, value)
     
     def iter_zip_jsons(
         self, 
-        dedup: dict = None,
+        dedup: dict | None = None,
+        subdir: str | None = None,
         metadata_only: bool = False,
-        subdir: str = None,
     ) -> (zf.ZipInfo, bytes | None):
         """
         Generate an iterable over the JSON-LD files within the dpkg .zip archive, 
@@ -147,15 +150,16 @@ class DataPackage:
         
         Args:
             dedup: deduplication index, as compiled by get_dedup_config()
-            metadata_only: if True, yield only the files' zf.ZipInfo metadata
             subdir: filter to only return files w/i a subdirectory of the .zip (e.g., 'processes') 
+            metadata_only: if True, yield only the files' zf.ZipInfo metadata
         """
         if dedup is None:
             dedup = {}
         objs_ignore = dedup.get(self.name, set()) | {'categories.json', 'openlca.json'}
         dirs_ignore = ('bin/', *self.excluded_types)
         if subdir in dirs_ignore:
-            log.exception(f'Cannot access subdir {subdir} due to excluded_types')
+            msg = f'Cannot access subdir {subdir} due to its presence in .excluded_types'
+            raise ValueError(msg)
         with self.zipfile as z:
             for metadata in z.infolist():
                 file_rpath = metadata.filename  # str, relative file path w/i .zip
@@ -174,7 +178,7 @@ class DataPackage:
     def fetch(self) -> None:
         """Check local cache for a data package; download if absent"""
         if self.path_zip.exists():
-            log.info(f'Already cached:\n\t{self.path_zip.as_posix()}')
+            log.debug(f'Already cached:\n\t{self.path_zip.as_posix()}')
         else:
             try:
                 # ask server to generate unique token, indexing dpkg for download
@@ -183,8 +187,8 @@ class DataPackage:
                                 .content.decode().strip())
                 # download dpkg via the token
                 dpkg_bytes = SESSION.get(f'download/json/{token}').content
-            except Exception as e:
-                log.exception(f'Bad download of {self.name}: {e}')
+            except Exception:
+                log.exception(f'Bad download of {self.name}')
                 raise
             with self.path_zip.open('xb') as f:
                 f.write(dpkg_bytes)
@@ -207,6 +211,9 @@ class Build:
             manifest = tomllib.load(f)
         dependencies = ()
         for dpkg_name, spec in manifest['dependencies'].items():
+            if 'commons_merged' in dpkg_name:
+                log.warning(f'Use of {dpkg_name} as a dependency is not recommended, '
+                            'unless combining with non-FLCAC data packages.')
             kwargs = {'name': dpkg_name}
             match spec:
                 case str():  # expects SemVer string or "*" wildcard
@@ -216,7 +223,6 @@ class Build:
                         case (None, None):
                             error_msg = ('Under [dependencies] in manifest TOML, '
                                          f'{dpkg_name} lacks a "version" or "commit" identfier')
-                            log.error(error_msg)
                             raise KeyError(error_msg)
                         case (_version, None):
                             kwargs |= {'version': _version}
@@ -226,7 +232,6 @@ class Build:
                             error_msg = ('Under [dependencies] in manifest TOML, '
                                          f'{dpkg_name} has both "version" and "commit" identifiers; '
                                          'please provide only one or the other.')
-                            log.error(error_msg)
                             raise ValueError(error_msg)
                     match spec.get('exclude', []):
                         case str() as _type:
@@ -246,12 +251,10 @@ class Build:
         for dpkg in self.dependencies:
             if dpkg.name not in dpkgs_available:
                 error_msg = f'No data package named "{self.name}" is available, per data_packages.yaml.'
-                log.error(error_msg)
                 raise KeyError(error_msg)
             elif (dpkg.version not in dpkgs_available[dpkg.name] 
                   and dpkg.commitId is None):
-                error_msg = f'Version "{self.version}" of data package "{self.name}" unavailable.'
-                log.error(error_msg)
+                error_msg = f'Version "{self.version}" of data package "{self.name}" is unavailable, per data_packages.yaml.'
                 raise KeyError(error_msg)
         """
         An 'indirect dependency' contains objects used across most/all other 
@@ -269,6 +272,10 @@ class Build:
             if name not in [dpkg.name for dpkg in self.dependencies])
         object.__setattr__(self, 'dependencies_indirect', dependencies_indirect)
     
+    def __getitem__(self, dpkg_name: int) -> str:
+        """Square bracket access for Build dependencies"""
+        return next((dpkg for dpkg in self.dependencies_all if dpkg.name == dpkg_name), None)
+
     def __str__(self) -> str:
         dpkgs_as_str = lambda dpkgs: ',\n\t'.join(str(dpkg) for dpkg in dpkgs)
         str_deps_direct = dpkgs_as_str(self.dependencies)
@@ -292,7 +299,7 @@ class Build:
             dpkg.fetch()
 
 
-def get_dedup_config(build: Build) -> dict:
+def get_dedup_config(build: Build) -> (dict, set):
     """
     Import deduplicate.yaml and invert it from
     (1) {parent_dpkg: [UUIDs duplicated in other_dpkg(s)]}, to
@@ -302,18 +309,28 @@ def get_dedup_config(build: Build) -> dict:
     with (PATHS.config / 'deduplicate.yaml').open() as file:
         dedup_orig = yaml.safe_load(file)
     dpkgs_build = {dpkg.name for dpkg in build.dependencies}
-    if dpkgs_build > dedup_orig.keys():
-        log.warning('One or more dependencies lack deduplicate.yaml entries:'
-                    f'\n\t{dpkgs_build - dedup_orig.keys()}'
-                    'Fall-back deduplication will occur via descending order of '
-                    f'[dependencies] entries in {build.manifest_path_short}')    
-    dedup = defaultdict(set)
+    if dpkgs_build - dedup_orig.keys():
+        log.warning(
+            format_log_list(
+                header='One or more dependencies lack deduplicate.yaml entries',
+                items=(dpkgs_build - dedup_orig.keys()),
+                footer=('Fall-back deduplication will occur via descending order '
+                        f'of [dependencies] entries in the manifest (path: '
+                        f'{build.manifest_path_short}).')))
+
+    dedup, dedup_nonbuild = (defaultdict(set), set())
     for dpkg_name, uuids_by_type in dedup_orig.items():
-        for _type, uuids in uuids_by_type.items():
-            if uuids is not None:
-                for dpkg_other in (dpkgs_build - {dpkg_name}):
-                    dedup[dpkg_other] |= {f'{_type}/{uuid}.json' for uuid in uuids}
-    return dict(dedup)
+        if not dpkg_name in dpkgs_build:
+            # compile non-build-dpkg UUIDs to suppress "Duplicate not yet addressed" warnings
+            for _type, uuids in uuids_by_type.items():
+                if uuids is not None:
+                    dedup_nonbuild |= {f'{_type}/{uuid}.json' for uuid in uuids}
+        else:
+            for _type, uuids in uuids_by_type.items():
+                if uuids is not None:
+                    for dpkg_other in (dpkgs_build - {dpkg_name}):
+                        dedup[dpkg_other] |= {f'{_type}/{uuid}.json' for uuid in uuids}
+    return dict(dedup), dedup_nonbuild
 
 
 def update_provider_links(process: dict, process_links: dict) -> dict:
@@ -377,7 +394,7 @@ def build_db(
     
     PATH_OUT_ZIP = PATHS.output / f'{build.name}_v{build.version}.zip'
         
-    dedup = get_dedup_config(build)
+    dedup, dedup_nonbuild = get_dedup_config(build)
     provider_updates = prepare_provider_links(build)
     # TODO: orchestrate dropping of "pass-through" bridge processes in linking.py
         # compile relative file paths of bridge processes to ignore:
@@ -387,25 +404,15 @@ def build_db(
     def _get_dpkg_flows(dpkg: DataPackage) -> dict:
         return {metadata.filename: metadata for metadata, _ 
                 in dpkg.iter_zip_jsons(metadata_only=True, subdir='flows')}
+            
+    flows_fedefl_elem = _get_dpkg_flows(build['elementary_flow_list'])
+    flows_useeio = _get_dpkg_flows(build['USEEIO_v2'])
+    # remove all FEDEFL elem. flows from USEEIO
+    flows_useeio_tech = {k: v for k, v in flows_useeio.items() if k not in flows_fedefl_elem}
     
-    flows_fedefl_elem, flows_useeio_tech = ({}, {})
-    for dpkg in build.dependencies_all:
-        match dpkg.name:
-            case 'elementary_flow_list':
-                flows_fedefl_elem = _get_dpkg_flows(dpkg)
-                zip_fedefl = dpkg.zipfile
-            case 'USEEIO_v2':
-                flows_useeio_tech = _get_dpkg_flows(dpkg)
-                zip_useeio = dpkg.zipfile
-        
-    if flows_useeio_tech and flows_fedefl_elem:
-        for flow in flows_fedefl_elem.keys():
-            flows_useeio_tech.pop(flow, None)
-    
-    # TODO: give same dedup priority to FEDEFL & USEEIO as direct dependencies
     with (zf.ZipFile(PATH_OUT_ZIP, 'w') as zip_build,
-          zip_fedefl if flows_fedefl_elem else nullcontext(),
-          zip_useeio if flows_useeio_tech else nullcontext()):
+          build['elementary_flow_list'].zipfile as zip_fedefl,
+          build['USEEIO_v2'].zipfile as zip_useeio):
         files_written = set()
         for dpkg in build.dependencies:
             # copy JSONs from dpkg to build .ZIP
@@ -416,14 +423,14 @@ def build_db(
                 if file_rpath in files_written:
                     if not subdir in ['processes', 'flows']:
                         log.debug('Duplicate @type not addressed by deduplicate.yaml:'
-                                  f'\n\t{dpkg.name}\n\t{file_rpath}')
+                                  f'\n\t{dpkg.name}:\n\t\t{file_rpath}')
                     elif (subdir == 'flows' and 
                           (file_rpath in flows_fedefl_elem or
                            file_rpath in flows_useeio_tech)):
                         pass
-                    else:
+                    elif file_rpath not in dedup_nonbuild:
                         log.warning('Duplicate not yet addressed by deduplicate.yaml:'
-                                    f'\n\t{dpkg.name}\n\t{file_rpath}')
+                                    f'\n\t{dpkg.name}:\n\t\t{file_rpath}')
                 # On-the-fly deduplication of objects from special-case dpkgs:
                 elif (subdir == 'flows' and file_rpath in flows_fedefl_elem):
                     zip_build.writestr(flows_fedefl_elem[file_rpath], 
