@@ -36,12 +36,11 @@ def df_to_nested_dict(df: pd.DataFrame, key_cols: tuple, value_col: str) -> dict
 def load_partial_json_process(file_stream: bytes)-> dict:
     """
     Parse only needed fragments of olca process JSON
-    
-    Here and elsewhere, using olca-schema classes could enable DRYer code and
-    cleaner .attribute indexing, but their .from_json and .to_json methods don't 
-    preserve the original JSON key order, which adds an extra layer of changes
-    to FLCAC JSONs modified during LDPM linking and obscures the actual diffs
     """
+    # Here and elsewhere, using olca-schema classes could enable DRYer code and
+    # cleaner .attribute indexing, but their .from_json and .to_json methods don't 
+    # preserve the original JSON key order, which adds an extra layer of changes
+    # to FLCAC JSONs modified during LDPM linking and obscures the actual diffs
     class RefEntity(msgspec.Struct):
         id: str = msgspec.field(name="@id")
         name: str
@@ -77,15 +76,15 @@ def compile_exchange_table(build: 'Build') -> pd.DataFrame:
     for dpkg in build.dependencies:
         for metadata, file_stream in dpkg.iter_zip_jsons(subdir='processes'):
             process = load_partial_json_process(file_stream.read())
-            processes.append({**process, 'dpkg': dpkg})
+            processes.append({**process, 'dpkg.name': dpkg.name})
     df_exchanges = (
         pd.json_normalize(data=processes,
                           record_path='exchanges',
                           record_prefix = 'e.',  # exchange
-                          meta=['@id', 'name', 'dpkg', 'category'],
+                          meta=['@id', 'name', 'dpkg.name', 'category'],
                           meta_prefix='p.',  # process
                           )
-          .astype({col: 'category' for col in ['p.dpkg', 'e.flow.flowType']})
+          .astype({col: 'category' for col in ['p.dpkg.name', 'e.flow.flowType']})
           .query('`e.flow.flowType` != "ELEMENTARY_FLOW"')
           .assign(**{
               'p.is_bridge': lambda _df: 
@@ -94,7 +93,7 @@ def compile_exchange_table(build: 'Build') -> pd.DataFrame:
           .drop(columns='p.category')
         )
     # check for non-unique exchange.internalId values within each process
-    fields_unique_exchange = ['p.@id', 'p.dpkg', 'e.internalId']
+    fields_unique_exchange = ['p.@id', 'p.dpkg.name', 'e.internalId']
     bad_exchange_mask = df_exchanges.duplicated(subset=fields_unique_exchange, keep=False)
     if sum(bad_exchange_mask) > 0:
         df_exchanges_bad = df_exchanges[bad_exchange_mask][fields_unique_exchange + ['e.flow.@id', 'e.flow.name']]
@@ -179,7 +178,7 @@ def assign_providers(
         .assign(**{
             'e.defaultProvider.@id': lambda _df:  # link bridges w/ e.description JSON pointers
                 _df['e.description'].str.extract(r'^{.*"defaultProvider.@id":\s*"(.+)"'), 
-            })  # TODO: if additional field/s needed, json.loads(_df['e.description']) 
+            })  # !!!: if additional field/s needed, instead use json.loads(_df['e.description'])
         .assign(**{
             'e.defaultProvider.@id': lambda _df:  # then link solo providers (incl. USEEIO bridges)
                 _df['e.defaultProvider.@id'].fillna(_df['e.flow.@id'].map(map_solo_providers)),
@@ -197,6 +196,24 @@ def assign_providers(
     links_config, links_rpath_config = get_linking_config(build)        
     links_rpath_all = merge_nested_dicts(links_rpath_auto, links_rpath_config)
     
+    # compile single-dpkg-provider flows into a deduplication index    
+    dedup_provider_flows = (df_providers[['p.dpkg.name', 'e.flow.@id']]
+                            .drop_duplicates()
+                            .drop_duplicates(subset='e.flow.@id', keep=False)
+                            .assign(**{'type': 'flows'})
+                            .pipe(df_to_nested_dict,
+                                  key_cols=['p.dpkg.name', 'type'], 
+                                  value_col='e.flow.@id')
+                            )
+    
+    # TODO: [performance] compile automatic + manual deduplication indices while exchange tables are in-memory; 
+        # then invert, keeping only the {other_dpkg: [file_rpath to ignore, ...]} values 
+        # where the e.flow.@id of file_rpath appears in other_dpkg (e.g., as a consumer flow)
+    
+    
+    # TODO: migrate linking template logic to separate function
+        # def generate_provider_links_template(...)
+        
     # compile dict of provider recommendations (recs) for remaining linkable consumers
     df_providers_multi = df_providers.loc[mask_multi_provider_flows]
     df_consumers_unlinked_multi = (
@@ -211,11 +228,13 @@ def assign_providers(
                            .isin(df_consumers_unlinked_multi['e.flow.@id'])]
         .query('not `e.flow.@id` == "3bca3bc6-2443-3184-8976-72dc98d258f6"')
             # too many electricity providers; drop here & add placeholder below
-        .assign(provider_candidate=lambda _df: _df['p.dpkg'].astype(str) + ': ' + _df['p.@id'])
-        # TODO: [later] sort candidates, putting same-dpkg providers first
+        .assign(provider_candidate=lambda _df: _df['p.dpkg.name'].astype(str) + ': ' + _df['p.@id'])
+            # TODO: [later] sort candidates, putting same-dpkg providers first
         .groupby('e.flow.@id')['provider_candidate'].agg(lambda x: 'Please select a provider:\n' + '\n'.join(x))
         .to_dict()
         )
+    providers_multi_candidates |= {'3bca3bc6-2443-3184-8976-72dc98d258f6':
+                                       'Please Select a Provider:\nUS_electricity_baseline: many'}
     # TODO: compile provider candidates as dict-like str [LEFT OFF HERE]
     '''
     Exchange info:
@@ -228,29 +247,25 @@ def assign_providers(
     \t\tprocess.name: <name>
     \t\tprocess.location: <location>
     '''
-    providers_multi_candidates |= {'3bca3bc6-2443-3184-8976-72dc98d258f6':
-                                       'Please Select a Provider:\nUS_electricity_baseline: many'}
     links_recommended = (
         df_consumers_unlinked_multi
-        .assign(provider_candidates=lambda _df: _df['e.flow.@id'].map(providers_multi_candidates),
-                dpkg_name=lambda _df: _df['p.dpkg'].apply(lambda _dpkg: _dpkg.name),
-                )
+        .assign(provider_candidates=lambda _df: _df['e.flow.@id'].map(providers_multi_candidates))
         .pipe(df_to_nested_dict,
-              key_cols=['dpkg_name', 'p.@id', 'e.flow.@id', 'e.internalId'], 
+              key_cols=['p.dpkg.name', 'p.@id', 'e.flow.@id', 'e.internalId'], 
               value_col='provider_candidates')
         )
     # merge provider_links.yaml onto links_recommended to denote predetermined links
     links_recommended_template = merge_nested_dicts(links_recommended, links_config, False)
     with (PATHS.config / '_provider_links_template.yaml').open('w') as file:
         yaml.safe_dump(links_recommended_template, file, default_flow_style=False)
-    return links_rpath_all
+    return links_rpath_all, dedup_provider_flows
 
 
 def prepare_provider_links(build: 'Build') -> dict:
     df_exchanges = compile_exchange_table(build)
     df_consumers_unlinked, df_providers = classify_exchanges(df_exchanges)
-    links_rpath_all = assign_providers(df_consumers_unlinked, df_providers, build)
-    return links_rpath_all
+    links_rpath_all, dedup_provider_flows = assign_providers(df_consumers_unlinked, df_providers, build)
+    return links_rpath_all, dedup_provider_flows
 
 
 # %% [later] attempt linking on p.location and/or e.location (once populated)
@@ -262,7 +277,7 @@ def prepare_provider_links(build: 'Build') -> dict:
 # temp = (df_providers_multi
 #         .assign(**{'p.location.name': lambda _df: _df['p.location'].str.get('name')})
 #         )
-# temp2 = temp[['e.flow.@id', 'p.location.name', 'p.dpkg']].value_counts()
+# temp2 = temp[['e.flow.@id', 'p.location.name', 'p.dpkg.name']].value_counts()
 # temp2 = temp2[temp2 > 0]
 
 # %% [later] add (drop_bridges: bool) arg to prepare_provider_links()
@@ -298,7 +313,6 @@ def prepare_provider_links(build: 'Build') -> dict:
 #     .query('`p.is_bridge`')
 #     .assign(**{'e.defaultProvider.dpkg_alias': lambda _df:
 #                    _df['p.name'].str.rsplit(r' to ', n=1).str[-1].str.strip(),
-#                # 'p.dpkg_name': lambda _df: _df['p.dpkg'].apply(lambda _dpkg: _dpkg.name),
 #                'p.is_bridge_to_USEEIO': lambda _df:
 #                    _df['e.defaultProvider.dpkg_alias'] == "USEEIO",
 #                })

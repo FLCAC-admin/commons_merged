@@ -25,7 +25,7 @@ from pathlib import Path
 
 import yaml
 
-from ldpm.utils import LOGGING_CONFIG, PATHS, find_file, format_log_list
+from ldpm.utils import LOGGING_CONFIG, PATHS, find_file, format_log_list, merge_nested_dicts
 
 logging.config.dictConfig(LOGGING_CONFIG)
 log = logging.getLogger(__name__)
@@ -92,12 +92,12 @@ class DataPackage:
             if _type not in valid_types:
                 invalid_types.append(_type)
         if invalid_types:
-            msg = msg = format_log_list(
+            msg = format_log_list(
                 header='Invalid excluded type(s) for {dpkg.name}',
                 items=invalid_types,
                 footer=('Please use only "folder" type labels of Zip packages in olca-schema docs:'
                         '\n\thttps://greendelta.github.io/olca-schema/#zip-packages'))
-            raise ValueError('\n' + msg)
+            raise ValueError(msg)
         # infer .group from .name
         try:
             groups = [group for group, dpkgs in INDEX_DPKG.items()
@@ -133,7 +133,7 @@ class DataPackage:
                 msg = ('Cannot initialize {self.name} with both .version and .commitId. '
                        'In manifest TOML, please use only `version` for a public release '
                        'or `commitId` for a pre-release (private).')
-                raise ValueError('\n' + msg)
+                raise ValueError(msg)
         # set post-init attributes on frozen instance
         for attr, value in attribute_updates.items():
             object.__setattr__(self, attr, value)
@@ -267,9 +267,9 @@ class Build:
             'Fed_Commons_core_database',  #  non-process objs.
             )
         dependencies_indirect = tuple(
-            DataPackage(name, dpkgs_available[name][0])
-            for name in names_indirect_dependencies
-            if name not in [dpkg.name for dpkg in self.dependencies])
+            DataPackage(dpkg_name, dpkgs_available[dpkg_name][0])
+            for dpkg_name in names_indirect_dependencies 
+            if dpkg_name not in self.dependencies_names)
         object.__setattr__(self, 'dependencies_indirect', dependencies_indirect)
     
     def __getitem__(self, dpkg_name: int) -> str:
@@ -285,6 +285,10 @@ class Build:
                 f'Dependencies, indirect:\n\t{str_deps_indirect}'
                 f'Created: {self.created_at.strftime("%y-%m-%d %T")}')
     
+    @property 
+    def dependencies_names(self) -> set[str]:
+        return {dpkg.name for dpkg in self.dependencies}
+    
     @property
     def dependencies_all(self) -> set[DataPackage]:
         return self.dependencies + self.dependencies_indirect
@@ -299,28 +303,52 @@ class Build:
             dpkg.fetch()
 
 
-def get_dedup_config(build: Build) -> (dict, set):
-    """
-    Import deduplicate.yaml and invert it from
-    (1) {parent_dpkg: [UUIDs duplicated in other_dpkg(s)]}, to
-    (2) {other_dpkg: file_rpath} to ignore, for each other_dpkg in the build,
-        where file_rpath is a .zip-internal relative file path
-    """
+def get_deduplication_index(build: Build) -> dict:
+    """Import deduplicate.yaml"""
     with (PATHS.config / 'deduplicate.yaml').open() as file:
-        dedup_orig = yaml.safe_load(file)
-    dpkgs_build = {dpkg.name for dpkg in build.dependencies}
-    if dpkgs_build - dedup_orig.keys():
+        dedup_config = yaml.safe_load(file)
+    if build.dependencies_names - dedup_config.keys():
         log.warning(
             format_log_list(
                 header='One or more dependencies lack deduplicate.yaml entries',
-                items=(dpkgs_build - dedup_orig.keys()),
+                items=(build.dependencies_names - dedup_config.keys()),
                 footer=('Fall-back deduplication will occur via descending order '
                         f'of [dependencies] entries in the manifest (path: '
                         f'{build.manifest_path_short}).')))
+    return dedup_config
 
+
+def invert_deduplication_index(dedup_config: dict, build: Build) -> (dict, set):
+    """
+    Invert the deduplicate.yaml index from
+        (1) {parent_dpkg: [UUID duplicated in other_dpkg(s), ...], ...} to
+        (2) {other_dpkg: [file_rpath to ignore, ...], ...} 
+    for each other_dpkg ∈ (build.dependencies - {parent_dpkg}),
+    where file_rpath denotes a .ZIP-internal relative file path.
+    """
+    # ensure non-overlapping UUID sets by parent dpkg
+    uuids_seen, uuids_nonunique = (set(), set())
+    for dpkg_name, uuids_by_type in dedup_config.items():
+        for uuids in uuids_by_type.values():
+            _set = set(uuids if uuids is not None else [])
+            if not uuids_seen.isdisjoint(_set):  # Fast check without allocating a new set
+                uuids_nonunique.update(_set & uuids_seen)
+            uuids_seen.update(_set)
+    
+    if uuids_nonunique:
+        msg = format_log_list(
+            header=('Deduplication collission—one or more objects have been assigned '
+                    'multiple parent dpkgs across deduplicate.yaml and/or the '
+                    'auto-compiled entries for single-dpkg-provider flows:'),
+            items=uuids_nonunique,
+            footer=('Please adjust the deduplicate.yaml file and/or troubleshoot '
+                    'with the dpkg curator directly.'))
+        raise RuntimeError(msg)
+    
+    # then invert
     dedup, dedup_nonbuild = (defaultdict(set), set())
-    for dpkg_name, uuids_by_type in dedup_orig.items():
-        if not dpkg_name in dpkgs_build:
+    for dpkg_name, uuids_by_type in dedup_config.items():
+        if not dpkg_name in build.dependencies_names:
             # compile non-build-dpkg UUIDs to suppress "Duplicate not yet addressed" warnings
             for _type, uuids in uuids_by_type.items():
                 if uuids is not None:
@@ -328,7 +356,7 @@ def get_dedup_config(build: Build) -> (dict, set):
         else:
             for _type, uuids in uuids_by_type.items():
                 if uuids is not None:
-                    for dpkg_other in (dpkgs_build - {dpkg_name}):
+                    for dpkg_other in (build.dependencies_names - {dpkg_name}):
                         dedup[dpkg_other] |= {f'{_type}/{uuid}.json' for uuid in uuids}
     return dict(dedup), dedup_nonbuild
 
@@ -393,9 +421,14 @@ def build_db(
     build.fetch_dependencies()
     
     PATH_OUT_ZIP = PATHS.output / f'{build.name}_v{build.version}.zip'
-        
-    dedup, dedup_nonbuild = get_dedup_config(build)
-    provider_updates = prepare_provider_links(build)
+    
+    # compile and merge deduplication indices, giving manual entries (dedup_config) 
+        # precedence over auto-compiled single-dpkg-provider flows (dedup_provider_flows)
+    dedup_config = get_deduplication_index(build)
+    provider_updates, dedup_provider_flows = prepare_provider_links(build)
+    dedup_combined = merge_nested_dicts(dedup_provider_flows, dedup_config) # TODO: deep merge
+    dedup, dedup_nonbuild = invert_deduplication_index(dedup_combined, build)
+    
     # TODO: orchestrate dropping of "pass-through" bridge processes in linking.py
         # compile relative file paths of bridge processes to ignore:
         # bridges_drop = [f'processes/{uuid}.json' for uuid in _new_linking_function()]
@@ -464,6 +497,7 @@ def build_db(
                         log.exception(f'Bad write for {file_rpath} from {str(dpkg)}')
                         raise
     # TODO: write resolved/frozen/locked manifest TOML to PATHS.output
+        # i.e., copy input manifest & replace each '*' w/ build dependency version
     print(f'\nWrote combined DB: {PATH_OUT_ZIP}')
 
 

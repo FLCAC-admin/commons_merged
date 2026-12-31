@@ -52,6 +52,9 @@ LOGGING_CONFIG = {
             'class': 'logging.StreamHandler',
             'level': 'INFO',
             'formatter': 'simple',
+            '.': {  # undocumented property to access handler attributes
+                'terminator': '\n\n'  # add extra line break after each log message
+            }
         },
         'file_build': {
             'class': 'logging.FileHandler',
@@ -146,14 +149,18 @@ def merge_nested_dicts(target: Mapping, source: Mapping, same_shape=True, path=[
         if not key in result:
             result[key] = source[key]
         else:
-            match [isinstance(x[key], Mapping) for x in (result, source)]:
+            match [isinstance(d[key], Mapping) for d in (result, source)]:
                 case [True, True]:
                     result[key] = merge_nested_dicts(result[key], source[key], same_shape, path + [str(key)])
                 case [False, False]:
-                    result[key] = source[key]
+                    if all([isinstance(d[key], list) for d in (result, source)]):
+                        result[key] = result[key] + source[key]  # if both values are lists, concatenate
+                    else:
+                        result[key] = source[key]  # copy terminal node
                 case [True, False] | [False, True]:
                     if same_shape:
                         raise Exception('Conflict at ' + '.'.join(path + [str(key)]))
                     elif source[key] is not None:
                         result[key] = source[key]
     return result
+
